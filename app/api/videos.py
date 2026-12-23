@@ -8,8 +8,9 @@ from flask import Blueprint, request, session
 
 from ..config import Config
 from ..db import use_cursor
-from ..security import (as_int, body, ensure_inside, fail, is_authenticated,
-                        login_required, ok, paging, safe_filename)
+from ..audit_report import latest_audit
+from ..security import (as_int, body, ensure_inside, fail, is_auditor,
+                        is_authenticated, login_required, ok, paging, rate_limit, safe_filename)
 
 logger = logging.getLogger(__name__)
 bp = Blueprint('videos', __name__)
@@ -44,7 +45,8 @@ def list_videos():
     keyword = (request.args.get('q') or '').strip()
     sort = request.args.get('sort', 'new')      # new | hot
 
-    where, params = [], []
+    # 公开列表只展示已过审内容；pending/rejected/hidden 都不可被匿名发现
+    where, params = ["v.audit_result = 'visible'"], []
     if tag:
         where.append('v.tags LIKE %s')
         params.append(f'%{tag}%')
@@ -79,17 +81,40 @@ def detail(video_id: int):
         row = cur.fetchone()
         if not row:
             return fail('作品不存在', 404)
+        # 未过审作品只允许作者本人与审核员查看；其他人统一 404，避免枚举
+        if (row.get('audit_result') != 'visible'
+                and row.get('user_id') != session.get('user_id')
+                and not is_auditor()):
+            return fail('作品不存在', 404)
         cur.execute('SELECT COUNT(*) AS c FROM dianzan WHERE video_id = %s', (video_id,))
         likes = (cur.fetchone() or {}).get('c', 0)
         cur.execute('SELECT COUNT(*) AS c FROM shoucang WHERE video_id = %s', (video_id,))
         collects = (cur.fetchone() or {}).get('c', 0)
         cur.execute('SELECT COUNT(*) AS c FROM comments WHERE video_id = %s', (video_id,))
         comments = (cur.fetchone() or {}).get('c', 0)
+        audit = latest_audit(cur, video_id)
 
     card = _row_to_card(row)
     card.update(likes=likes, collects=collects, comment_count=comments,
-                audit_result=row.get('audit_result'), violations=row.get('violations'))
+                audit_result=row.get('audit_result'), violations=row.get('violations'),
+                audit=audit)
     return ok(video=card)
+
+
+@bp.get('/videos/<int:video_id>/audit')
+def video_audit(video_id: int):
+    """可回放的 AI 审核报告：结论、理由、证据、切片时间轴（刷新/换角色仍在）。"""
+    with use_cursor() as (_c, cur):
+        cur.execute('SELECT user_id, audit_result FROM video_records WHERE id = %s', (video_id,))
+        row = cur.fetchone()
+        if not row:
+            return fail('作品不存在', 404)
+        if (row.get('audit_result') != 'visible'
+                and row.get('user_id') != session.get('user_id')
+                and not is_auditor()):
+            return fail('作品不存在', 404)
+        audit = latest_audit(cur, video_id)
+    return ok(audit=audit)
 
 
 @bp.post('/videos/<int:video_id>/view')
@@ -118,12 +143,56 @@ def my_videos():
     uid = session['user_id']
     with use_cursor() as (_c, cur):
         cur.execute(
-            f'SELECT {VIDEO_FIELDS}, v.audit_result FROM video_records v '
+            f'SELECT {VIDEO_FIELDS}, v.audit_result, v.violations FROM video_records v '
             f'LEFT JOIN users u ON v.user_id = u.id '
             f'WHERE v.user_id = %s ORDER BY v.upload_time DESC', (uid,))
         rows = cur.fetchall() or []
-    return ok(items=[{**_row_to_card(r), 'status': r.get('audit_result') or 'visible'}
-                     for r in rows])
+        cur.execute("""
+            SELECT id, video_id, reason, status, decision_note, created_at, decided_at
+            FROM appeals WHERE user_id = %s ORDER BY id DESC
+        """, (uid,))
+        appeal_rows = cur.fetchall() or []
+    appeals = {}
+    for a in appeal_rows:
+        if a['video_id'] not in appeals:
+            appeals[a['video_id']] = {
+                'id': a['id'], 'status': a.get('status') or 'pending',
+                'reason': a.get('reason') or '',
+                'decision_note': a.get('decision_note') or '',
+                'created_at': str(a.get('created_at') or ''),
+                'decided_at': str(a.get('decided_at') or '') if a.get('decided_at') else '',
+            }
+    return ok(items=[{
+        **_row_to_card(r), 'status': r.get('audit_result') or 'visible',
+        'violations': r.get('violations') or '',
+        'appeal': appeals.get(r['id']),
+    } for r in rows])
+
+
+@bp.post('/videos/<int:video_id>/appeal')
+@login_required
+@rate_limit(10, 3600, 'video-appeal')
+def appeal_video(video_id: int):
+    """作者对已拒绝作品提交申诉（每条作品同时最多一条待处理申诉）。"""
+    reason = (body().get('reason') or '').strip()
+    if len(reason) < 5:
+        return fail('请填写至少 5 个字的申诉理由')
+    if len(reason) > 500:
+        return fail('申诉理由最多 500 字')
+    uid = session['user_id']
+    with use_cursor(commit=True) as (_c, cur):
+        cur.execute('SELECT user_id, audit_result FROM video_records WHERE id = %s', (video_id,))
+        row = cur.fetchone()
+        if not row or row.get('user_id') != uid:
+            return fail('作品不存在或无权限', 404)
+        if row.get('audit_result') != 'rejected':
+            return fail('只有被拒绝的作品可以申诉', 409)
+        cur.execute("SELECT id FROM appeals WHERE video_id = %s AND status = 'pending'", (video_id,))
+        if cur.fetchone():
+            return fail('该作品已有一条待处理申诉', 409)
+        cur.execute("INSERT INTO appeals (video_id, user_id, reason, status) VALUES (%s,%s,%s,'pending')",
+                    (video_id, uid, reason[:500]))
+    return ok(message='申诉已提交，等待审核员复核')
 
 
 @bp.delete('/videos/<int:video_id>')
@@ -138,6 +207,9 @@ def delete_video(video_id: int):
         return fail('作品不存在或无权限', 403)
 
     with use_cursor(commit=True) as (_c, cur):
+        # 同步清掉该投稿的人工审核队列项，避免删除后审核台出现幽灵条目
+        cur.execute('DELETE FROM NOAI_shenhe WHERE user_id = %s AND zuopin_url = %s',
+                    (uid, row.get('zuopin_url') or ''))
         for table in ('notifications', 'comments', 'dianzan', 'shoucang', 'lishi'):
             cur.execute(f'DELETE FROM {table} WHERE video_id = %s', (video_id,))
         cur.execute('DELETE FROM video_records WHERE id = %s', (video_id,))
@@ -156,22 +228,30 @@ def delete_video(video_id: int):
 @bp.post('/videos/<int:video_id>/status')
 @login_required
 def set_status(video_id: int):
-    """下架 / 恢复。"""
+    """作者只能下架自己的已过审作品，或恢复自己下架的作品；不能自过审。"""
     status = (body().get('status') or 'hidden').strip()
     if status not in ('visible', 'hidden'):
         return fail('状态只能是 visible 或 hidden')
     uid = session['user_id']
+    allowed_from = {'hidden': 'visible', 'visible': 'hidden'}
     with use_cursor(commit=True) as (_c, cur):
-        cur.execute('UPDATE video_records SET audit_result = %s '
-                    'WHERE id = %s AND user_id = %s', (status, video_id, uid))
-        if cur.rowcount == 0:
+        cur.execute('SELECT audit_result FROM video_records WHERE id = %s AND user_id = %s',
+                    (video_id, uid))
+        row = cur.fetchone()
+        if not row:
             return fail('作品不存在或无权限', 403)
+        current = row.get('audit_result') or ''
+        if current != allowed_from[status]:
+            return fail('当前审核状态不允许该操作；未过审作品不能由作者自行改为公开', 409)
+        cur.execute('UPDATE video_records SET audit_result = %s WHERE id = %s AND user_id = %s',
+                    (status, video_id, uid))
     return ok(status=status)
 
 
 # ---------------- 投稿（人工审核通道 + AI 预审） ----------------
 @bp.post('/videos/upload')
 @login_required
+@rate_limit(30, 3600, 'video-upload')
 def upload():
     if 'file' not in request.files:
         return fail('请选择视频文件')
@@ -181,6 +261,15 @@ def upload():
     ext = ext.lower()
     if ext not in Config.ALLOWED_VIDEO_EXT:
         return fail(f'不支持的格式 {ext}，仅支持 mp4 / mov')
+
+    # 不只信扩展名：读文件头确认是 MP4/MOV 容器（ftyp/moov/mdat）
+    head = file.stream.read(64) or b''
+    try:
+        file.stream.seek(0)
+    except Exception:
+        return fail('无法读取上传文件')
+    if b'ftyp' not in head and b'moov' not in head and b'mdat' not in head:
+        return fail('文件内容不是有效的 mp4 / mov 视频')
 
     clean = safe_filename(stem)
     folder_name = f'{clean}_{uuid.uuid4().hex[:6]}{ext}'
@@ -192,6 +281,10 @@ def upload():
     file.save(stored)
 
     size = os.path.getsize(stored)
+    if size == 0:
+        import shutil as _shutil
+        _shutil.rmtree(folder, ignore_errors=True)
+        return fail('视频文件为空')
     tags = (request.form.get('tags') or '').strip()[:255]
     title = (request.form.get('title') or raw_name)[:200]
     # 作品简介（可选）：AI 创作副驾生成的文案可以直接带过来

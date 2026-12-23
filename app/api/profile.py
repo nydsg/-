@@ -31,7 +31,7 @@ def public_profile(user_id: int):
             SELECT v.id, v.zuopin_name, v.cover_path, v.zuopin_url, v.view_count,
                    v.tags, v.upload_time
             FROM video_records v
-            WHERE v.user_id = %s AND (v.audit_result IS NULL OR v.audit_result <> 'hidden')
+            WHERE v.user_id = %s AND v.audit_result = 'visible'
             ORDER BY v.upload_time DESC LIMIT 30
         """, (user_id,))
         works = cur.fetchall() or []
@@ -145,14 +145,14 @@ def search():
                    v.tags, u.name AS author_name
             FROM video_records v LEFT JOIN users u ON v.user_id = u.id
             WHERE (v.zuopin_name LIKE %s OR v.tags LIKE %s)
-              AND (v.audit_result IS NULL OR v.audit_result <> 'hidden')
+              AND v.audit_result = 'visible'
             ORDER BY v.view_count DESC LIMIT %s OFFSET %s
         """, (like, like, size, offset))
         rows = cur.fetchall() or []
         cur.execute("""
             SELECT COUNT(*) AS c FROM video_records v
             WHERE (v.zuopin_name LIKE %s OR v.tags LIKE %s)
-              AND (v.audit_result IS NULL OR v.audit_result <> 'hidden')
+              AND v.audit_result = 'visible'
         """, (like, like))
         total = (cur.fetchone() or {}).get('c', 0)
         cur.execute("""
@@ -184,13 +184,13 @@ def shorts():
             SELECT v.id, v.zuopin_name, v.cover_path, v.zuopin_url, v.view_count,
                    v.tags, u.name AS author_name
             FROM video_records v LEFT JOIN users u ON v.user_id = u.id
-            WHERE v.audit_result IS NULL OR v.audit_result <> 'hidden'
+            WHERE v.audit_result = 'visible'
             ORDER BY v.view_count DESC, v.upload_time DESC LIMIT 12
         """)
         rows = cur.fetchall() or []
         cur.execute("""
             SELECT tags FROM video_records
-            WHERE tags IS NOT NULL AND tags <> '' LIMIT 200
+            WHERE tags IS NOT NULL AND tags <> '' AND audit_result = 'visible' LIMIT 200
         """)
         raw_tags = cur.fetchall() or []
 

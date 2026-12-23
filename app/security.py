@@ -2,6 +2,8 @@
 import logging
 import os
 import re
+import time
+from collections import defaultdict, deque
 from functools import wraps
 
 from flask import jsonify, request, session
@@ -71,6 +73,29 @@ def auditor_required(view):
             return fail('需要审核员权限', 403)
         return view(*args, **kwargs)
     return wrapper
+
+
+# ---------------- 简易限流（单进程内存；演示/单机部署够用） ----------------
+_RATE_BUCKETS: dict[str, deque] = defaultdict(deque)
+
+
+def rate_limit(limit: int, window_seconds: int, scope: str = ''):
+    """限制同一 IP/登录用户对某类接口的调用频次。"""
+    def decorator(view):
+        @wraps(view)
+        def wrapper(*args, **kwargs):
+            now = time.monotonic()
+            key = f"{scope or request.endpoint}:{request.remote_addr or 'local'}:{session.get('user_id', 'anon')}"
+            q = _RATE_BUCKETS[key]
+            cutoff = now - window_seconds
+            while q and q[0] < cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                return fail('请求过于频繁，请稍后再试', 429)
+            q.append(now)
+            return view(*args, **kwargs)
+        return wrapper
+    return decorator
 
 
 # ---------------- 文件名 / 路径 ----------------

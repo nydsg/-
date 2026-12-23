@@ -75,17 +75,39 @@ ALL_DIRS = (UPLOAD_DIR, TEMP_DIR, NOAI_DIR, AVATAR_DIR, BG_DIR,
             DYNAMIC_DIR, FAV_BG_DIR, SPA_DIR)
 
 
+def _read_or_create_secret_key():
+    """SECRET_KEY：环境变量 → .secret_key 文件 → 生成并落盘（gitignored）。"""
+    env_key = os.environ.get('SECRET_KEY')
+    if env_key:
+        return env_key
+    saved = _read_file('.secret_key')
+    if saved:
+        return saved
+    new_key = secrets.token_hex(32)
+    try:
+        key_path = _path('.secret_key')
+        with open(key_path, 'w', encoding='utf-8') as fh:
+            fh.write(new_key)
+        try:
+            os.chmod(key_path, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return new_key
+
+
 class Config:
     # 安全
-    SECRET_KEY = os.environ.get('SECRET_KEY') or _read_file('.secret_key') \
-        or secrets.token_hex(32)
+    SECRET_KEY = _read_or_create_secret_key()
     SESSION_COOKIE_HTTPONLY = True
     SESSION_COOKIE_SAMESITE = 'Lax'
     SESSION_COOKIE_SECURE = _env_bool('SESSION_COOKIE_SECURE', False)
     PERMANENT_SESSION_LIFETIME = 3600 * 24 * 7
 
     # 上传
-    MAX_CONTENT_LENGTH = 500 * 1024 * 1024
+    MAX_UPLOAD_MB = _env_int('MAX_UPLOAD_MB', 200)
+    MAX_CONTENT_LENGTH = MAX_UPLOAD_MB * 1024 * 1024
     MAX_FRAMES = 15
     ALLOWED_VIDEO_EXT = {'.mp4', '.mov'}
     ALLOWED_IMAGE_EXT = {'.jpg', '.jpeg', '.png', '.webp'}
@@ -100,6 +122,7 @@ class Config:
     DYNAMIC_DIR = DYNAMIC_DIR
     FAV_BG_DIR = FAV_BG_DIR
     SPA_DIR = SPA_DIR
+    ALL_DIRS = ALL_DIRS
 
     # 数据库
     DB_CONFIG = {
@@ -117,17 +140,23 @@ class Config:
     # 服务
     HOST = os.environ.get('HOST', '127.0.0.1')
     PORT = _env_int('PORT', 8000)
-    DEBUG = _env_bool('DEBUG', True)
+    # 默认关闭调试器：Werkzeug debugger 不能暴露到 0.0.0.0 / 公网
+    DEBUG = _env_bool('DEBUG', False)
 
     # ---------- AI 配置 ----------
     # 任意 OpenAI 兼容端点都可用：DeepSeek / 智谱 / 通义 / OpenAI / 本地 Ollama
     AI_BASE_URL = os.environ.get('AI_BASE_URL', 'https://api.deepseek.com/v1')
     AI_API_KEY = os.environ.get('AI_API_KEY', '')
     AI_MODEL = os.environ.get('AI_MODEL', 'deepseek-chat')
-    AI_VISION_MODEL = os.environ.get('AI_VISION_MODEL', '')   # 留空则复用 AI_MODEL
+    AI_VISION_MODEL = os.environ.get('AI_VISION_MODEL', '')   # 必须显式指定多模态模型；留空不启用视觉
     AI_TIMEOUT = _env_int('AI_TIMEOUT', 60)
     AI_MAX_TOKENS = _env_int('AI_MAX_TOKENS', 1200)
     AI_ENABLED = bool(AI_API_KEY)
+
+    # 审核员申请：默认需注册满 30 天，由现有审核员在审核台审批；
+    # ALLOW_SELF_AUDITOR=1 仅建议本地演示，满足天数后直接开通。
+    AUDITOR_APPLY_MIN_DAYS = _env_int('AUDITOR_APPLY_MIN_DAYS', 30)
+    ALLOW_SELF_AUDITOR = _env_bool('ALLOW_SELF_AUDITOR', False)
 
     # 审核阈值（可由环境变量覆盖，便于现场调参演示）
     AUDIT_PASS_THRESHOLD = _env_int('AUDIT_PASS_THRESHOLD', 75)   # >= 自动通过
