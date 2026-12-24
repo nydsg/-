@@ -198,8 +198,9 @@ def vlm_describe(frame_paths: list[str], filename: str = '',
     client = LLMClient()
     if not client.vision_enabled or not frame_paths:
         return {'ok': False, 'available': False, 'frames': [],
-                'note': '多模态模型未启用（需 AI_API_KEY + AI_VISION_MODEL）',
-                'risks': [], 'categories': [], 'tags': []}
+                'note': '多模态模型未启用（需 AI_API_KEY + 显式配置 AI_VISION_MODEL）',
+                'risks': [], 'categories': [], 'tags': [],
+                'coverage': 0.0, 'partial': True, 'expected_frames': 0}
 
     picked = frame_select(frame_paths, keep=max_frames)
     cache_key = _vlm_cache_key(picked, client.vision_model)
@@ -213,8 +214,12 @@ def vlm_describe(frame_paths: list[str], filename: str = '',
     results: list[dict] = []
     errors: list[str] = []
     started = time.time()
+    deadline = started + _VLM_TOTAL_BUDGET
 
     for item in picked:
+        if time.time() >= deadline:
+            errors.append('视觉分析超出总预算，剩余帧已跳过')
+            break
         try:
             with open(item['path'], 'rb') as f:
                 b64 = base64.b64encode(f.read()).decode()
@@ -225,28 +230,26 @@ def vlm_describe(frame_paths: list[str], filename: str = '',
         for attempt in (0, 1):
             try:
                 res = client.vision(VLM_PROMPT, [b64], max_tokens=700)
-                parsed = _parse_vision_json(res.content)
-                if parsed is None:
-                    errors.append(f"帧 {item['index']} 返回非 JSON")
-                else:
-                    parsed.update(frame=item['index'], ts=item.get('ts', 0),
-                                  latency_ms=res.latency_ms)
-                break
             except Exception as e:
-                msg = str(e)
-                # 免费额度常有 QPS 限制：命中 429 时退避重试一次
-                if attempt == 0 and ('429' in msg or 'rate' in msg.lower()
-                                     or 'concurrency' in msg.lower()):
-                    time.sleep(1.5)
-                    continue
-                errors.append(f"帧 {item['index']} 调用失败: {msg[:80]}")
+                # 429/5xx/超时已由 LLMClient.vision 统一做一次有界重试；这里不再叠加
+                errors.append(f"帧 {item['index']} 调用失败: {str(e)[:80]}")
                 break
+            parsed = _parse_vision_json(res.content)
+            if parsed is not None:
+                parsed.update(frame=item['index'], ts=item.get('ts', 0),
+                              latency_ms=res.latency_ms)
+                break
+            errors.append(f"帧 {item['index']} 返回非 JSON")
         if parsed:
             results.append(parsed)
 
+    expected = len(picked)
+    coverage = round(len(results) / expected, 2) if expected else 0.0
+    partial = len(results) < expected
     if not results:
         return {'ok': False, 'available': True, 'frames': [], 'risks': [],
                 'categories': [], 'tags': [], 'errors': errors[:3],
+                'coverage': 0.0, 'partial': True, 'expected_frames': expected,
                 'note': f'多模态调用失败：{errors[0] if errors else "未知原因"}'}
 
     # 汇总风险与标签
@@ -282,6 +285,10 @@ def vlm_describe(frame_paths: list[str], filename: str = '',
         'elapsed_ms': int((time.time() - started) * 1000),
         'errors': errors[:3],
         'model': client.vision_model,
+        # coverage：成功解析的关键帧 / 计划分析的关键帧；partial 时上层不得自动通过
+        'coverage': coverage,
+        'partial': partial,
+        'expected_frames': expected,
     }
     _remember_vlm(cache_key, payload)
     return payload
@@ -304,6 +311,8 @@ def _vlm_cache_key(picked: list[dict], model: str) -> str:
 _VLM_CACHE: dict[str, dict] = {}
 _VLM_TTL = 3600          # 1 小时
 _VLM_CACHE_MAX = 64
+# 一次整片 VLM 分析的总预算（秒）：3 帧串行 + 重试也不至于拖到几分钟
+_VLM_TOTAL_BUDGET = 60
 
 
 def _remember_vlm(key: str, result: dict) -> None:
@@ -329,7 +338,10 @@ def _parse_vision_json(text: str) -> dict | None:
         data = json.loads(raw[start:end + 1])
         if not isinstance(data, dict):
             return None
-        data.setdefault('risky', [])
+        # 必须真的返回了风险列表才把这一帧当作有效证据；空 JSON / 报错 JSON 不能当“无风险”
+        if not isinstance(data.get('risky'), list):
+            return None
+        data['risky'] = [r for r in data['risky'] if isinstance(r, dict)]
         data.setdefault('tags', [])
         data.setdefault('scene', '')
         data.setdefault('text_in_image', '')

@@ -38,14 +38,26 @@ def _segment_verdict(vlm: dict) -> dict:
         return {'verdict': 'unknown', 'score': 50, 'confidence': 0.2,
                 'risks': [], 'note': vlm.get('note') or '多模态不可用',
                 'categories': []}
+    if vlm.get('partial'):
+        # 只成功理解了一部分关键帧：覆盖不足，不能让该段“未见风险”地通过
+        return {'verdict': 'unknown', 'score': 50, 'confidence': 0.2,
+                'risks': vlm.get('risks') or [],
+                'categories': vlm.get('categories') or [],
+                'note': f"多模态仅完成部分关键帧（coverage={vlm.get('coverage')}），无法确认"}
 
     risks = vlm.get('risks') or []
     worst = None
     for r in risks:
-        sev = str(r.get('severity') or 'low').lower()
+        raw = str(r.get('severity') or '').strip().lower()
+        # 白名单之外（critical / 缺失 / 中文等级等）一律 unknown，绝不能落进 pass
+        sev = raw if raw in ('high', 'medium', 'low') else 'unknown'
         if worst is None or _SEV_WEIGHT.get(sev, 3) < _SEV_WEIGHT.get(worst, 3):
             worst = sev
 
+    if worst == 'unknown':
+        return {'verdict': 'manual', 'score': 50, 'confidence': 0.2,
+                'risks': risks, 'categories': vlm.get('categories') or [],
+                'note': '风险等级缺失或无法识别，转人工确认'}
     if worst == 'high':
         return {'verdict': 'reject', 'score': 15, 'confidence': 0.85,
                 'risks': risks, 'categories': vlm.get('categories') or [],
@@ -73,10 +85,16 @@ def _aggregate(segments: list[dict]) -> dict:
     scored = [s for s in segments if s.get('verdict') != 'unknown']
     categories: list[str] = []
     reasons: list[str] = []
+    kw_cats: list[str] = []
     for s in segments:
         for c in s.get('categories') or []:
             if c not in categories:
                 categories.append(c)
+        for c in (s.get('kw_hits') or {}).keys():
+            if c not in categories:
+                categories.append(c)
+            if c not in kw_cats:
+                kw_cats.append(c)
 
     if 'reject' in verdicts:
         overall = 'reject'
@@ -106,6 +124,13 @@ def _aggregate(segments: list[dict]) -> dict:
         score = 95
         reasons.append(f'{len(segments)} 个切片均未发现风险')
         confidence = 0.6
+
+    # 画面文字命中风险关键词时，至少转人工；不能因为 VLM 的 risky 为空就自动通过
+    if kw_cats and overall == 'pass':
+        overall = 'manual'
+        score = min(score, 72)
+        confidence = 0.45
+        reasons.append('画面文字命中风险关键词，需人工确认：' + '、'.join(kw_cats[:3]))
 
     # fail-closed 总闸：完全没有证据时绝不自动通过
     evidence_strength = len(scored)
@@ -185,6 +210,7 @@ def run(video_path: str, filename: str = '',
                 'note': judged['note'],
                 'frame_ts': (seg.get('frames') or [{}])[0].get('ts'),
                 'motion': (seg.get('frames') or [{}])[0].get('motion'),
+                'coverage': vlm.get('coverage'),
                 'latency_ms': int((time.time() - t0) * 1000),
             }
             results.append(seg_result)

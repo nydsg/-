@@ -19,6 +19,34 @@ from ..config import Config
 
 logger = logging.getLogger(__name__)
 
+# 重试策略：只对 429 / 5xx / 网络超时/连接类错误，最多重试 1 次（有界等待，避免演示卡死）
+_MAX_RETRIES = 1
+_RETRY_BACKOFF_BASE = 0.8
+_RETRY_BACKOFF_CAP = 2.0
+# 单帧 VLM 请求超时上限：3 帧串行 + 重试也不会拖到几分钟
+_VISION_TIMEOUT_CAP = 20
+
+
+def _is_retryable(exc: Exception) -> bool:
+    if isinstance(exc, requests.exceptions.HTTPError):
+        resp = getattr(exc, 'response', None)
+        code = getattr(resp, 'status_code', None)
+        return code == 429 or (isinstance(code, int) and 500 <= code < 600)
+    return isinstance(exc, (requests.exceptions.Timeout,
+                            requests.exceptions.ConnectionError,
+                            requests.exceptions.ChunkedEncodingError))
+
+
+def _retry_wait(exc: Exception, attempt: int) -> float:
+    wait = _RETRY_BACKOFF_BASE * (attempt + 1)
+    try:
+        ra = (getattr(getattr(exc, 'response', None), 'headers', None) or {}).get('Retry-After')
+        if ra is not None:
+            wait = float(ra)
+    except (TypeError, ValueError):
+        pass
+    return min(_RETRY_BACKOFF_CAP, max(0.2, wait))
+
 
 @dataclass
 class ToolCall:
@@ -43,8 +71,10 @@ class LLMClient:
         self.base_url = (Config.AI_BASE_URL or '').rstrip('/')
         self.api_key = Config.AI_API_KEY or ''
         self.model = Config.AI_MODEL or 'deepseek-chat'
-        self.vision_model = Config.AI_VISION_MODEL or self.model
-        self.timeout = Config.AI_TIMEOUT
+        # 视觉模型必须显式配置；绝不回退成文本模型再标 vision_enabled=True
+        self.vision_model = (Config.AI_VISION_MODEL or '').strip()
+        self.timeout = max(1, int(Config.AI_TIMEOUT or 60))
+        self.vision_timeout = max(1, min(self.timeout, _VISION_TIMEOUT_CAP))
         self.max_tokens = Config.AI_MAX_TOKENS
 
     @property
@@ -53,8 +83,25 @@ class LLMClient:
 
     @property
     def vision_enabled(self) -> bool:
-        """是否具备看图能力（有 key 且有视觉模型名）。"""
+        """必须显式配置 AI_VISION_MODEL 才启用多模态（不拿文本模型冒充视觉模型）。"""
         return bool(self.enabled and self.vision_model)
+
+    def _post(self, payload: dict, timeout: float):
+        """POST /chat/completions：429 / 5xx / 网络超时最多重试 1 次。"""
+        url = f'{self.base_url}/chat/completions'
+        headers = {'Authorization': f'Bearer {self.api_key}',
+                   'Content-Type': 'application/json'}
+        for attempt in range(_MAX_RETRIES + 1):
+            try:
+                resp = requests.post(url, headers=headers, json=payload, timeout=timeout)
+                resp.raise_for_status()
+                return resp
+            except Exception as exc:
+                if attempt >= _MAX_RETRIES or not _is_retryable(exc):
+                    raise
+                wait = _retry_wait(exc, attempt)
+                logger.warning('LLM 请求失败（%s），%.2fs 后重试 1 次', exc, wait)
+                time.sleep(wait)
 
     # ---------------- 同步调用（Agent 用） ----------------
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
@@ -74,13 +121,7 @@ class LLMClient:
             payload['tools'] = tools
             payload['tool_choice'] = tool_choice
 
-        resp = requests.post(
-            f'{self.base_url}/chat/completions',
-            headers={'Authorization': f'Bearer {self.api_key}',
-                     'Content-Type': 'application/json'},
-            json=payload, timeout=self.timeout,
-        )
-        resp.raise_for_status()
+        resp = self._post(payload, self.timeout)
         data = resp.json()
         choice = (data.get('choices') or [{}])[0]
         msg = choice.get('message') or {}
@@ -116,6 +157,9 @@ class LLMClient:
                              latency_ms=int((time.time() - started) * 1000))
         if not image_b64_list:
             return LLMResult(content='', model='no-image')
+        vision_model = model or self.vision_model
+        if not vision_model:
+            raise ValueError('未配置 AI_VISION_MODEL，不能调用多模态模型')
 
         content: list[dict] = [
             {'type': 'image_url',
@@ -125,18 +169,12 @@ class LLMClient:
         content.append({'type': 'text', 'text': prompt})
 
         payload = {
-            'model': model or self.vision_model,
+            'model': vision_model,
             'messages': [{'role': 'user', 'content': content}],
             'temperature': 0.1,
             'max_tokens': max_tokens,
         }
-        resp = requests.post(
-            f'{self.base_url}/chat/completions',
-            headers={'Authorization': f'Bearer {self.api_key}',
-                     'Content-Type': 'application/json'},
-            json=payload, timeout=self.timeout,
-        )
-        resp.raise_for_status()
+        resp = self._post(payload, self.vision_timeout)
         data = resp.json()
         msg = ((data.get('choices') or [{}])[0].get('message') or {})
         return LLMResult(
