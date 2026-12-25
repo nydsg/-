@@ -1,10 +1,12 @@
 import { useAuth } from '../store/auth'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import type { ReactNode } from 'react'
 
 export function RequireAuth({ children }: { children: ReactNode }) {
   const { user, initialized } = useAuth()
   const navigate = useNavigate()
+  const location = useLocation()
+  const next = encodeURIComponent(location.pathname + location.search)
 
   if (!initialized) {
     return (
@@ -23,10 +25,18 @@ export function RequireAuth({ children }: { children: ReactNode }) {
             登录后即可投稿、评论、收藏，并使用 AI 创作工坊。
           </p>
           <div className="mt-6 flex justify-center gap-2">
-            <button className="btn-primary" onClick={() => navigate('/login')}>
+            <button
+              type="button"
+              className="btn-primary"
+              onClick={() => navigate(`/login?next=${next}`)}
+            >
               去登录
             </button>
-            <button className="btn-ghost" onClick={() => navigate('/register')}>
+            <button
+              type="button"
+              className="btn-ghost"
+              onClick={() => navigate(`/register?next=${next}`)}
+            >
               注册账号
             </button>
           </div>

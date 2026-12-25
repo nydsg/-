@@ -11,7 +11,10 @@ export class ApiError extends Error {
   }
 }
 
-async function parse<T>(res: Response): Promise<T> {
+/** 全局 401 事件：App 监听后清理登录态并带 next 跳登录页 */
+export const UNAUTHORIZED_EVENT = 'dsh:unauthorized'
+
+async function parse<T>(res: Response, path: string): Promise<T> {
   let payload: any = null
   try {
     payload = await res.json()
@@ -20,6 +23,10 @@ async function parse<T>(res: Response): Promise<T> {
   }
   if (!res.ok) {
     const msg = payload?.error || payload?.message || `请求失败（${res.status}）`
+    // 登录接口本身返回 401 表示“用户名或密码错误”，不要触发全局登出跳转
+    if (res.status === 401 && !path.startsWith('/auth/login') && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(UNAUTHORIZED_EVENT))
+    }
     throw new ApiError(msg, res.status)
   }
   return payload as T
@@ -36,7 +43,7 @@ export const api = {
         ).toString()
       : ''
     const res = await fetch(`/api${path}${qs}`, { credentials: 'same-origin' })
-    return parse<T>(res)
+    return parse<T>(res, path)
   },
 
   async post<T>(path: string, body?: unknown) {
@@ -46,7 +53,7 @@ export const api = {
       headers: JSON_HEADERS,
       body: body === undefined ? undefined : JSON.stringify(body),
     })
-    return parse<T>(res)
+    return parse<T>(res, path)
   },
 
   async patch<T>(path: string, body?: unknown) {
@@ -56,7 +63,7 @@ export const api = {
       headers: JSON_HEADERS,
       body: body === undefined ? undefined : JSON.stringify(body),
     })
-    return parse<T>(res)
+    return parse<T>(res, path)
   },
 
   async del<T>(path: string) {
@@ -64,7 +71,7 @@ export const api = {
       method: 'DELETE',
       credentials: 'same-origin',
     })
-    return parse<T>(res)
+    return parse<T>(res, path)
   },
 
   async upload<T>(path: string, form: FormData) {
@@ -73,7 +80,7 @@ export const api = {
       credentials: 'same-origin',
       body: form,
     })
-    return parse<T>(res)
+    return parse<T>(res, path)
   },
 }
 

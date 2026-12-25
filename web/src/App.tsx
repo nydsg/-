@@ -1,7 +1,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { BrowserRouter, Route, Routes, useLocation } from 'react-router-dom'
+import { BrowserRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { lazy, Suspense, useEffect } from 'react'
 import { Header } from './components/Header'
+import { useAuth } from './store/auth'
+import { UNAUTHORIZED_EVENT } from './lib/api'
 import { RequireAuth } from './components/RequireAuth'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { RouteSkeleton } from './components/RouteSkeleton'
@@ -40,6 +42,9 @@ const ReviewPage = lazy(() =>
 const ProfilePage = lazy(() =>
   import('./pages/ProfilePage').then((m) => ({ default: m.ProfilePage })),
 )
+const MySubmissionsPage = lazy(() =>
+  import('./pages/MySubmissionsPage').then((m) => ({ default: m.MySubmissionsPage })),
+)
 const NotFoundPage = lazy(() =>
   import('./pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })),
 )
@@ -63,11 +68,35 @@ function ScrollToTop() {
   return null
 }
 
+/** 全局 401：清理登录态并带 next 回跳登录页（登录接口自身的 401 不触发） */
+function AuthEvents() {
+  const navigate = useNavigate()
+  const location = useLocation()
+  useEffect(() => {
+    const onUnauthorized = () => {
+      useAuth.setState({ user: null, initialized: true, loading: false })
+      if (location.pathname !== '/login') {
+        const next = location.pathname + location.search
+        navigate(`/login?next=${encodeURIComponent(next)}`, { replace: true })
+      }
+    }
+    window.addEventListener(UNAUTHORIZED_EVENT, onUnauthorized)
+    return () => window.removeEventListener(UNAUTHORIZED_EVENT, onUnauthorized)
+  }, [navigate, location.pathname, location.search])
+  return null
+}
+
 function Shell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:absolute focus:left-3 focus:top-3 focus:z-50 focus:rounded-lg focus:bg-white focus:px-3 focus:py-2 focus:text-sm focus:text-ink focus:shadow-card"
+      >
+        跳到主要内容
+      </a>
       <Header />
-      <main>{children}</main>
+      <main id="main-content">{children}</main>
       <footer className="mt-10 border-t border-ink-line/70 py-6 text-center text-xs text-ink-mute">
         校园创作 · AI 内容共治社区 · 多模态审核 Agent / RAG 规范检索 / 人工复核闭环
       </footer>
@@ -80,6 +109,7 @@ export default function App() {
     <ErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <BrowserRouter>
+          <AuthEvents />
           <ScrollToTop />
           <Suspense fallback={<RouteSkeleton />}>
             <Routes>
@@ -97,6 +127,22 @@ export default function App() {
                       <Route path="/video/:id" element={<VideoPage />} />
                       <Route path="/u/:id" element={<ProfilePage />} />
                       <Route
+                        path="/mine"
+                        element={
+                          <RequireAuth>
+                            <MySubmissionsPage />
+                          </RequireAuth>
+                        }
+                      />
+                      <Route
+                        path="/my-submissions"
+                        element={
+                          <RequireAuth>
+                            <MySubmissionsPage />
+                          </RequireAuth>
+                        }
+                      />
+                      <Route
                         path="/submit"
                         element={
                           <RequireAuth>
@@ -112,7 +158,14 @@ export default function App() {
                           </RequireAuth>
                         }
                       />
-                      <Route path="/review" element={<ReviewPage />} />
+                      <Route
+                        path="/review"
+                        element={
+                          <RequireAuth>
+                            <ReviewPage />
+                          </RequireAuth>
+                        }
+                      />
                       <Route path="*" element={<NotFoundPage />} />
                     </Routes>
                   </Shell>

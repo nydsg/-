@@ -2,7 +2,7 @@ import { useSearchParams, Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import type { Paged, VideoCard } from '../lib/types'
-import { EmptyState, Skeleton, VideoCardItem } from '../components/ui'
+import { EmptyState, ErrorState, Skeleton, VideoCardItem, errorMessage } from '../components/ui'
 
 interface SearchResp extends Paged<VideoCard> {
   keyword: string
@@ -36,7 +36,11 @@ export function SearchPage() {
           {q ? `搜索「${q}」` : tag ? `标签 #${tag}` : '发现作品'}
         </h1>
         <p className="mt-1 text-sm text-ink-mute">
-          {result.data ? `共 ${result.data.total} 个结果` : '按标题与标签检索'}
+          {result.data
+            ? `共 ${result.data.total} 个结果`
+            : result.isError
+              ? '加载失败'
+              : '按标题与标签检索'}
         </p>
       </div>
 
@@ -58,6 +62,12 @@ export function SearchPage() {
             </div>
           ))}
         </div>
+      ) : result.isError ? (
+        <ErrorState
+          title="搜索失败"
+          message={errorMessage(result.error)}
+          onRetry={() => void result.refetch()}
+        />
       ) : result.data?.items?.length ? (
         <>
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">

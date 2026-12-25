@@ -2,7 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { Link, useParams } from 'react-router-dom'
 import { api } from '../lib/api'
 import type { VideoCard } from '../lib/types'
-import { EmptyState, Skeleton, VideoCardItem } from '../components/ui'
+import { EmptyState, ErrorState, Skeleton, VideoCardItem, errorMessage } from '../components/ui'
 
 interface ProfileResp {
   user: {
@@ -23,7 +23,7 @@ export function ProfilePage() {
   const { id } = useParams()
   const uid = Number(id)
 
-  const { data, isLoading, isError } = useQuery({
+  const { data, isLoading, isError, error, refetch } = useQuery({
     queryKey: ['profile', uid],
     queryFn: () => api.get<ProfileResp>(`/users/${uid}`),
     enabled: Number.isFinite(uid),
@@ -43,7 +43,18 @@ export function ProfilePage() {
     )
   }
 
-  if (isError || !data) {
+  if (isError) {
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-16">
+        <ErrorState
+          title="个人主页加载失败"
+          message={errorMessage(error)}
+          onRetry={() => void refetch()}
+        />
+      </div>
+    )
+  }
+  if (!data) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-16">
         <EmptyState title="用户不存在" hint="该主页可能已被删除。" />
@@ -121,7 +132,11 @@ export function ProfilePage() {
         {works.length ? (
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
             {works.map((v, i) => (
-              <VideoCardItem key={v.id} video={v} index={i} />
+              <VideoCardItem
+                key={v.id}
+                video={{ ...v, author: v.author || user.name }}
+                index={i}
+              />
             ))}
           </div>
         ) : (

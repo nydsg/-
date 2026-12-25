@@ -1,7 +1,7 @@
 import { clsx } from 'clsx'
-import type { ReactNode } from 'react'
+import type { ReactNode, SyntheticEvent } from 'react'
 import { Link } from 'react-router-dom'
-import { coverOf, formatViews } from '../lib/api'
+import { FALLBACK_COVER, coverOf, formatViews } from '../lib/api'
 import type { VideoCard as VideoCardType } from '../lib/types'
 
 export function Skeleton({ className }: { className?: string }) {
@@ -27,6 +27,52 @@ export function EmptyState({
       {action && <div className="mt-4">{action}</div>}
     </div>
   )
+}
+
+/** 统一错误态：加载失败时给明确原因 + 重试，不伪装成空列表 */
+export function ErrorState({
+  title = '加载失败',
+  message,
+  onRetry,
+}: {
+  title?: string
+  message?: string
+  onRetry?: () => void
+}) {
+  return (
+    <div
+      role="alert"
+      className="flex flex-col items-center justify-center rounded-card border border-rose-200 bg-rose-50/60 px-6 py-12 text-center"
+    >
+      <div className="mb-2 text-2xl" aria-hidden="true">
+        ⚠️
+      </div>
+      <p className="text-sm font-medium text-ink">{title}</p>
+      {message && (
+        <p className="mt-1 max-w-md break-words text-xs leading-relaxed text-ink-soft">
+          {message}
+        </p>
+      )}
+      {onRetry && (
+        <button type="button" onClick={onRetry} className="btn-ghost mt-4 h-9 text-xs">
+          重新加载
+        </button>
+      )}
+    </div>
+  )
+}
+
+/** 把 unknown 错误转成可展示文案 */
+export function errorMessage(err: unknown, fallback = '网络异常，请稍后重试'): string {
+  return err instanceof Error && err.message ? err.message : fallback
+}
+
+/** 封面加载失败时换占位图（只回退一次，避免死循环） */
+export function coverFallback(e: SyntheticEvent<HTMLImageElement>) {
+  const el = e.currentTarget
+  if (el.dataset.fallback === '1') return
+  el.dataset.fallback = '1'
+  el.src = FALLBACK_COVER
 }
 
 export function Badge({
@@ -69,10 +115,11 @@ export function VideoCardItem({ video, index = 0 }: { video: VideoCardType; inde
             src={coverOf(video.cover)}
             alt={video.title}
             loading="lazy"
+            onError={coverFallback}
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.04]"
           />
           <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/55 to-transparent px-2.5 pb-1.5 pt-6">
-            <span className="text-[11px] font-medium text-white/90">
+            <span className="text-[11px] font-medium text-white">
               ▶ {formatViews(video.views)} 次播放
             </span>
           </div>
@@ -82,7 +129,7 @@ export function VideoCardItem({ video, index = 0 }: { video: VideoCardType; inde
             {video.title}
           </h3>
           <div className="flex items-center justify-between text-xs text-ink-mute">
-            <span className="truncate">{video.author}</span>
+            <span className="truncate">{video.author || '同学'}</span>
             {video.tags.length > 0 && (
               <span className="ml-2 shrink-0 text-brand-500">#{video.tags[0]}</span>
             )}

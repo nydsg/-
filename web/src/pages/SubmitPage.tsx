@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import type {
   AuditResult,
@@ -14,8 +15,12 @@ import { SegmentTimeline } from '../components/SegmentTimeline'
 type Phase = 'idle' | 'uploading' | 'auditing' | 'done' | 'error'
 type AuditMode = 'whole' | 'segment'
 
+const MAX_VIDEO_BYTES = 500 * 1024 * 1024
+const VIDEO_EXT = /\.(mp4|mov)$/i
+
 export function SubmitPage() {
   const navigate = useNavigate()
+  const qc = useQueryClient()
   // 支持从 AI 工坊「带着这些去投稿」带参跳转，预填标题与标签
   const [searchParams] = useSearchParams()
   const fileRef = useRef<HTMLInputElement>(null)
@@ -37,11 +42,46 @@ export function SubmitPage() {
   const [segPlan, setSegPlan] = useState<SegmentPlan | null>(null)
   const [segments, setSegments] = useState<SegmentItem[]>([])
   const [segResult, setSegResult] = useState<SegmentAuditResult | null>(null)
+  // 上传成功后记录本次审核目标，失败时可直接重试审核而不用重新上传
+  const [lastAudit, setLastAudit] = useState<{ videoId: number; mode: AuditMode } | null>(null)
 
   const onPick = (f: File | null) => {
+    if (!f) return
+    if (!VIDEO_EXT.test(f.name)) {
+      setError('仅支持 mp4 / mov 格式的视频文件')
+      return
+    }
+    if (f.size > MAX_VIDEO_BYTES) {
+      setError(
+        `视频大小不能超过 500MB（当前 ${(f.size / 1024 / 1024).toFixed(1)} MB），请压缩或剪辑后再上传`,
+      )
+      return
+    }
+    setError('')
     setFile(f)
     // 已有预填标题（来自 AI 文案）时不要被文件名覆盖
-    if (f && !title.trim()) setTitle(f.name.replace(/\.[^.]+$/, ''))
+    if (!title.trim()) setTitle(f.name.replace(/\.[^.]+$/, ''))
+  }
+
+  /** 再投一个：清空文件、表单与全部审核状态（含切片），避免带着旧结果重复提交 */
+  const resetForNew = () => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    setPhase('idle')
+    setProgress(0)
+    setSteps([])
+    setResult(null)
+    setError('')
+    setFile(null)
+    setTitle('')
+    setTags('')
+    setDesc('')
+    setAiTags([])
+    setSegPlan(null)
+    setSegments([])
+    setSegResult(null)
+    setLastAudit(null)
+    if (fileRef.current) fileRef.current.value = ''
   }
 
   const genTags = async () => {
@@ -50,7 +90,7 @@ export function SubmitPage() {
     try {
       const res = await api.post<{ tags: string[] }>('/ai/tags', {
         title,
-        desc: tags,
+        desc,
       })
       setAiTags(res.tags ?? [])
     } catch {
@@ -62,6 +102,7 @@ export function SubmitPage() {
 
   const startAudit = (videoId?: number) => {
     setPhase('auditing')
+    setError('')
     setSteps([])
     setResult(null)
     const controller = new AbortController()
@@ -77,6 +118,7 @@ export function SubmitPage() {
         } else if (ev.type === 'result') {
           setResult(ev as AuditResult)
           setPhase('done')
+          void qc.invalidateQueries({ queryKey: ['my-videos'] })
         } else if (ev.type === 'error') {
           setError(ev.message ?? 'AI 审核失败')
           setPhase('error')
@@ -102,6 +144,8 @@ export function SubmitPage() {
           return
         }
         await consume(res, handlers)
+      }).catch((err: Error) => {
+        if (err.name !== 'AbortError') handlers.onError(err)
       })
     }
   }
@@ -113,6 +157,15 @@ export function SubmitPage() {
       setError('请选择视频文件')
       return
     }
+    if (!VIDEO_EXT.test(file.name)) {
+      setError('仅支持 mp4 / mov 格式的视频文件')
+      return
+    }
+    if (file.size > MAX_VIDEO_BYTES) {
+      setError(`视频大小不能超过 500MB（当前 ${(file.size / 1024 / 1024).toFixed(1)} MB）`)
+      return
+    }
+    setLastAudit(null)
     setPhase('uploading')
     setProgress(0)
     try {
@@ -126,6 +179,8 @@ export function SubmitPage() {
         form,
       )
       setProgress(100)
+      setLastAudit({ videoId: res.video_id, mode })
+      void qc.invalidateQueries({ queryKey: ['my-videos'] })
       // 上传成功后立刻跑 AI 审核，让用户看到完整时间线
       if (mode === 'segment') {
         startSegmentAudit(res.video_id)
@@ -141,6 +196,7 @@ export function SubmitPage() {
   /** 切片审核：逐段判定，结论能定位到具体秒数 */
   const startSegmentAudit = (videoId?: number) => {
     setPhase('auditing')
+    setError('')
     setSegPlan(null)
     setSegments([])
     setSegResult(null)
@@ -173,6 +229,7 @@ export function SubmitPage() {
             } else if (ev.type === 'result') {
               setSegResult(ev as SegmentAuditResult)
               setPhase('done')
+              void qc.invalidateQueries({ queryKey: ['my-videos'] })
             } else if (ev.type === 'error') {
               setError(ev.message ?? '切片审核失败')
               setPhase('error')
@@ -202,20 +259,34 @@ export function SubmitPage() {
       <form onSubmit={submit} className="card p-6">
         {/* 文件选择 */}
         <div
+          role="button"
+          tabIndex={0}
+          aria-label="选择或拖拽上传视频文件"
           onClick={() => fileRef.current?.click()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault()
+              fileRef.current?.click()
+            }
+          }}
           onDragOver={(e) => e.preventDefault()}
           onDrop={(e) => {
             e.preventDefault()
             onPick(e.dataTransfer.files?.[0] ?? null)
           }}
-          className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-ink-line bg-surface-page/60 px-6 py-10 text-center transition-colors hover:border-brand-300 hover:bg-brand-50/40"
+          className="flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed border-ink-line bg-surface-page/60 px-6 py-10 text-center transition-colors hover:border-brand-300 hover:bg-brand-50/40 focus-visible:ring-2 focus-visible:ring-brand-300"
         >
           <input
             ref={fileRef}
+            id="submit-file"
             type="file"
             accept="video/mp4,video/quicktime"
+            aria-label="选择视频文件"
             className="hidden"
-            onChange={(e) => onPick(e.target.files?.[0] ?? null)}
+            onChange={(e) => {
+              onPick(e.target.files?.[0] ?? null)
+              e.target.value = ''
+            }}
           />
           <div className="mb-2 text-2xl">{file ? '🎞️' : '⬆️'}</div>
           {file ? (
@@ -236,8 +307,11 @@ export function SubmitPage() {
         {/* 元信息 */}
         <div className="mt-5 grid gap-4 sm:grid-cols-2">
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-ink-soft">作品标题</label>
+            <label htmlFor="submit-title" className="mb-1.5 block text-xs font-medium text-ink-soft">
+              作品标题
+            </label>
             <input
+              id="submit-title"
               className="input"
               value={title}
               onChange={(e) => setTitle(e.target.value)}
@@ -245,10 +319,11 @@ export function SubmitPage() {
             />
           </div>
           <div>
-            <label className="mb-1.5 block text-xs font-medium text-ink-soft">
+            <label htmlFor="submit-tags" className="mb-1.5 block text-xs font-medium text-ink-soft">
               标签（逗号分隔）
             </label>
             <input
+              id="submit-tags"
               className="input"
               value={tags}
               onChange={(e) => setTags(e.target.value)}
@@ -260,10 +335,13 @@ export function SubmitPage() {
         {/* 作品简介：AI 创作副驾生成的内容可直接预填到这里 */}
         <div className="mt-4">
           <div className="mb-1.5 flex items-center justify-between">
-            <label className="text-xs font-medium text-ink-soft">作品简介（可选）</label>
+            <label htmlFor="submit-desc" className="text-xs font-medium text-ink-soft">
+              作品简介（可选）
+            </label>
             <span className="text-[11px] text-ink-mute">{desc.length}/1000</span>
           </div>
           <textarea
+            id="submit-desc"
             className="input min-h-[84px] resize-y py-2.5 text-sm"
             value={desc}
             maxLength={1000}
@@ -318,13 +396,32 @@ export function SubmitPage() {
         </div>
 
         {error && (
-          <div className="mt-4 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-600">{error}</div>
+          <div
+            role="alert"
+            className="mt-4 flex flex-wrap items-center gap-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-600"
+          >
+            <span className="min-w-0 flex-1">{error}</span>
+            {lastAudit && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (lastAudit.mode === 'segment') startSegmentAudit(lastAudit.videoId)
+                  else startAudit(lastAudit.videoId)
+                }}
+                className="btn-ghost h-7 shrink-0 px-2 text-[11px]"
+              >
+                重试审核（无需重新上传）
+              </button>
+            )}
+          </div>
         )}
 
         {/* 审核模式：整片 vs 切片 */}
         <div className="mt-5 rounded-xl border border-ink-line/70 bg-surface-page/50 p-3">
-          <div className="mb-2 text-xs font-medium text-ink-soft">审核方式</div>
-          <div className="flex flex-col gap-2 sm:flex-row">
+          <div className="mb-2 text-xs font-medium text-ink-soft" id="audit-mode-label">
+            审核方式
+          </div>
+          <div className="flex flex-col gap-2 sm:flex-row" role="group" aria-labelledby="audit-mode-label">
             {[
               {
                 key: 'segment' as AuditMode,
@@ -340,9 +437,11 @@ export function SubmitPage() {
               <button
                 key={m.key}
                 type="button"
+                aria-pressed={mode === m.key}
+                disabled={phase === 'uploading' || phase === 'auditing'}
                 onClick={() => setMode(m.key)}
                 className={
-                  'flex-1 rounded-lg border px-3 py-2 text-left transition-colors ' +
+                  'flex-1 rounded-lg border px-3 py-2 text-left transition-colors disabled:opacity-60 ' +
                   (mode === m.key
                     ? 'border-brand-300 bg-brand-50'
                     : 'border-ink-line bg-white hover:border-brand-200')
@@ -400,6 +499,33 @@ export function SubmitPage() {
           result={segResult}
           running={phase === 'auditing'}
         />
+      )}
+
+      {/* ★ 切片审核完成后的收尾动作：避免用户留在原地重复提交 */}
+      {mode === 'segment' && phase === 'done' && segResult && (
+        <div className="card mt-4 flex flex-wrap items-center gap-2 p-4">
+          <p className="mr-auto text-xs leading-relaxed text-ink-soft">
+            审核结果已保存。可去「我的投稿」查看状态，或再投一个作品。
+          </p>
+          {lastAudit && (
+            <button
+              type="button"
+              className="btn-ghost h-9 text-xs"
+              onClick={() => navigate(`/video/${lastAudit.videoId}`)}
+            >
+              查看作品与审核报告
+            </button>
+          )}
+          <button type="button" className="btn-ghost h-9 text-xs" onClick={() => navigate('/mine')}>
+            查看我的投稿
+          </button>
+          <button type="button" className="btn-ghost h-9 text-xs" onClick={() => navigate('/')}>
+            回首页
+          </button>
+          <button type="button" className="btn-primary h-9 text-xs" onClick={resetForNew}>
+            再投一个
+          </button>
+        </div>
       )}
 
       {/* ★ 审核时间线：AI 思考过程可视化 */}
@@ -548,22 +674,23 @@ export function SubmitPage() {
             )}
 
             <div className="flex flex-wrap gap-2 border-t border-ink-line/70 px-5 py-3">
-              <button className="btn-ghost h-9 text-xs" onClick={() => navigate('/')}>
+              <button type="button" className="btn-ghost h-9 text-xs" onClick={() => navigate('/')}>
                 回首页
               </button>
-              <button
-                className="btn-ghost h-9 text-xs"
-                onClick={() => {
-                  setPhase('idle')
-                  setFile(null)
-                  setSteps([])
-                  setResult(null)
-                }}
-              >
-                再投一个
-              </button>
-              <button className="btn-soft h-9 text-xs" onClick={() => navigate('/studio')}>
+              {lastAudit && (
+                <button
+                  type="button"
+                  className="btn-ghost h-9 text-xs"
+                  onClick={() => navigate(`/video/${lastAudit.videoId}`)}
+                >
+                  查看作品与审核报告
+                </button>
+              )}
+              <button type="button" className="btn-soft h-9 text-xs" onClick={() => navigate('/studio')}>
                 去 AI 工坊看完整报告
+              </button>
+              <button type="button" className="btn-ghost h-9 text-xs" onClick={resetForNew}>
+                再投一个
               </button>
             </div>
           </div>
