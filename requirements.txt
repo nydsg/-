@@ -3,8 +3,10 @@
 # 安装：pip install -r requirements.txt
 # AI 审核依赖（torch / CLIP / easyocr 等）可选，见 requirements-ai.txt
 Flask>=3.0,<4
-Flask-SQLAlchemy>=3.1
 PyMySQL>=1.1
+requests>=2.31
 opencv-python>=4.8,<5
 numpy>=1.24,<3
 pillow>=10.0
+# 将合成演示视频转码为浏览器 <video> 可播的 H.264（缺该包时 make_test_videos 回退 mp4v）
+imageio-ffmpeg>=0.4.9
