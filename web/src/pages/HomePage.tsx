@@ -4,9 +4,11 @@ import { api } from '../lib/api'
 import type { Paged, TagCount, VideoCard } from '../lib/types'
 import {
   EmptyState,
+  ErrorState,
   SectionTitle,
   Skeleton,
   VideoCardItem,
+  errorMessage,
 } from '../components/ui'
 
 interface ShortsResp {
@@ -27,16 +29,14 @@ export function HomePage() {
     retry: 1,
   })
 
-  const dbDown = shorts.isError || latest.isError
-
   return (
     <div className="mx-auto max-w-6xl px-4 py-6">
       {/* Hero：原版首页的橙红主视觉 */}
-      <section className="relative mb-8 overflow-hidden rounded-2xl bg-brand-500 px-7 py-10 text-white sm:px-12 sm:py-14">
+      <section className="relative mb-8 overflow-hidden rounded-2xl bg-gradient-to-br from-brand-700 via-brand-800 to-brand-900 px-7 py-10 text-white sm:px-12 sm:py-14">
         <div className="absolute -right-10 -top-16 h-56 w-56 rounded-full bg-white/10" />
         <div className="absolute -bottom-20 right-24 h-64 w-64 rounded-full bg-white/10" />
         <div className="relative max-w-xl">
-          <span className="inline-flex items-center gap-1.5 rounded-pill bg-white/20 px-3 py-1 text-[11px] font-medium backdrop-blur">
+          <span className="inline-flex items-center gap-1.5 rounded-pill bg-black/25 px-3 py-1 text-[11px] font-medium backdrop-blur">
             ✨ AI 内容共治 · 多模态审核 Agent
           </span>
           <h1 className="mt-4 text-2xl font-semibold leading-snug sm:text-3xl">
@@ -44,7 +44,7 @@ export function HomePage() {
             <br className="hidden sm:block" />
             值得一个更懂它的舞台
           </h1>
-          <p className="mt-3 text-sm leading-relaxed text-white/85">
+          <p className="mt-3 text-sm leading-relaxed text-white">
             上传你的校园创作，AI Agent 会逐帧理解画面与文字，
             结合校规与历史判例给出可解释的审核结论。
           </p>
@@ -58,14 +58,6 @@ export function HomePage() {
           </div>
         </div>
       </section>
-
-      {dbDown && (
-        <div className="mb-6 rounded-card border border-amber-200 bg-amber-50 px-4 py-3 text-xs leading-relaxed text-amber-700">
-          <strong className="font-medium">数据库暂不可用。</strong>
-          页面骨架已正常渲染，作品数据需要连接 MySQL 后才会显示。 可访问{' '}
-          <code className="rounded bg-amber-100 px-1">/api/health</code> 查看具体状态。
-        </div>
-      )}
 
       {/* 标签云 */}
       {!!shorts.data?.tags?.length && (
@@ -99,6 +91,12 @@ export function HomePage() {
         </SectionTitle>
         {shorts.isLoading ? (
           <GridSkeleton />
+        ) : shorts.isError ? (
+          <ErrorState
+            title="热门推荐加载失败"
+            message={errorMessage(shorts.error)}
+            onRetry={() => void shorts.refetch()}
+          />
         ) : shorts.data?.items?.length ? (
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
             {shorts.data.items.map((v, i) => (
@@ -123,6 +121,12 @@ export function HomePage() {
         <SectionTitle>最新上传</SectionTitle>
         {latest.isLoading ? (
           <GridSkeleton />
+        ) : latest.isError ? (
+          <ErrorState
+            title="最新上传加载失败"
+            message={errorMessage(latest.error)}
+            onRetry={() => void latest.refetch()}
+          />
         ) : latest.data?.items?.length ? (
           <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
             {latest.data.items.map((v, i) => (

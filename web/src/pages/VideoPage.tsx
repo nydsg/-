@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { api, coverOf, formatViews } from '../lib/api'
+import { ApiError, api, coverOf, formatViews } from '../lib/api'
 import type { Comment, VideoDetail } from '../lib/types'
 import { useAuth } from '../store/auth'
-import { Badge, EmptyState, Skeleton, Spinner } from '../components/ui'
+import { Badge, EmptyState, ErrorState, Skeleton, Spinner, errorMessage } from '../components/ui'
+import { AuditReportPanel } from '../components/AuditReportPanel'
 
 export function VideoPage() {
   const { id } = useParams()
@@ -13,6 +14,7 @@ export function VideoPage() {
   const qc = useQueryClient()
   const [comment, setComment] = useState('')
   const [posting, setPosting] = useState(false)
+  const [actionError, setActionError] = useState('')
 
   const detail = useQuery({
     queryKey: ['video', videoId],
@@ -42,32 +44,39 @@ export function VideoPage() {
     retry: 1,
   })
 
-  // 播放量：进入页面计一次，并写入浏览历史
+  // 播放量：进入页面计一次。不要把 user 放进这里，否则登录态初始化会再触发一次。
   useEffect(() => {
     if (!Number.isFinite(videoId)) return
     void api.post(`/videos/${videoId}/view`).catch(() => undefined)
-    if (user) void api.post('/history', { video_id: videoId }).catch(() => undefined)
+  }, [videoId])
+
+  // 写入浏览历史（登录后才写；登录态就绪后补写一次）
+  useEffect(() => {
+    if (!Number.isFinite(videoId) || !user) return
+    void api.post('/history', { video_id: videoId }).catch(() => undefined)
   }, [videoId, user])
 
   const video = detail.data?.video
 
   const toggleLike = async () => {
     if (!user) return
+    setActionError('')
     try {
       await api.post(`/videos/${videoId}/like`)
       void qc.invalidateQueries({ queryKey: ['like', videoId] })
-    } catch {
-      /* 忽略 */
+    } catch (err) {
+      setActionError(errorMessage(err, '点赞失败，请稍后重试'))
     }
   }
 
   const toggleCollect = async () => {
     if (!user) return
+    setActionError('')
     try {
       await api.post(`/videos/${videoId}/collect`, { folder: '默认收藏夹' })
       void qc.invalidateQueries({ queryKey: ['collect', videoId] })
-    } catch {
-      /* 忽略 */
+    } catch (err) {
+      setActionError(errorMessage(err, '收藏失败，请稍后重试'))
     }
   }
 
@@ -79,6 +88,7 @@ export function VideoPage() {
       await api.post(`/videos/${videoId}/comments`, { content: comment.trim() })
       setComment('')
       void qc.invalidateQueries({ queryKey: ['comments', videoId] })
+      void qc.invalidateQueries({ queryKey: ['video', videoId] })
     } catch (err) {
       alert(err instanceof Error ? err.message : '评论失败')
     } finally {
@@ -98,7 +108,19 @@ export function VideoPage() {
     )
   }
 
-  if (detail.isError || !video) {
+  if (detail.isError && !(detail.error instanceof ApiError && detail.error.status === 404)) {
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-16">
+        <ErrorState
+          title="作品加载失败"
+          message={errorMessage(detail.error)}
+          onRetry={() => void detail.refetch()}
+        />
+      </div>
+    )
+  }
+
+  if (!video) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-16">
         <EmptyState
@@ -113,6 +135,15 @@ export function VideoPage() {
       </div>
     )
   }
+
+  const auditBadge =
+    video.audit_result === 'visible'
+      ? ({ label: '已通过', tone: 'success' } as const)
+      : video.audit_result === 'rejected'
+        ? ({ label: '未通过', tone: 'danger' } as const)
+        : video.audit_result === 'hidden'
+          ? ({ label: '已下架', tone: 'default' } as const)
+          : ({ label: '待审核', tone: 'warn' } as const)
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6">
@@ -141,7 +172,7 @@ export function VideoPage() {
                 <span>{video.created_at.slice(0, 10)}</span>
               </>
             )}
-            {video.tags.map((t) => (
+            {(video.tags ?? []).map((t) => (
               <Link key={t} to={`/search?tag=${encodeURIComponent(t)}`} className="chip-brand">
                 #{t}
               </Link>
@@ -180,6 +211,11 @@ export function VideoPage() {
               💬 评论 <span className="text-ink-mute">{video.comment_count}</span>
             </span>
           </div>
+          {actionError && (
+            <p role="alert" className="mt-2 rounded-lg bg-rose-50 px-3 py-2 text-xs text-rose-600">
+              {actionError}
+            </p>
+          )}
 
           {/* 评论 */}
           <section className="mt-6">
@@ -189,7 +225,11 @@ export function VideoPage() {
 
             {user ? (
               <form onSubmit={submitComment} className="mb-5">
+                <label htmlFor="comment-input" className="sr-only">
+                  评论内容
+                </label>
                 <textarea
+                  id="comment-input"
                   value={comment}
                   onChange={(e) => setComment(e.target.value)}
                   placeholder="友善评论，让作者感受到支持…"
@@ -223,6 +263,12 @@ export function VideoPage() {
                   <Skeleton key={i} className="h-16 w-full" />
                 ))}
               </div>
+            ) : comments.isError ? (
+              <ErrorState
+                title="评论加载失败"
+                message={errorMessage(comments.error)}
+                onRetry={() => void comments.refetch()}
+              />
             ) : comments.data?.items?.length ? (
               <ul className="space-y-4">
                 {comments.data.items.map((c) => (
@@ -235,35 +281,28 @@ export function VideoPage() {
           </section>
         </div>
 
-        {/* 侧栏：AI 审核结论（可解释性展示） */}
+        {/* 侧栏：审核状态摘要（完整证据链在下方 AI 审核报告） */}
         <aside className="space-y-4">
           <div className="card p-4">
             <h3 className="flex items-center gap-1.5 text-sm font-semibold text-ink">
-              🛡️ 内容审核
+              <span aria-hidden="true">🛡️</span> 内容审核
             </h3>
-            <p className="mt-2 text-xs leading-relaxed text-ink-mute">
-              本作品经多模态审核 Agent 检查：画面、文字、元信息三路证据综合判定。
+            <p className="mt-2 text-xs leading-relaxed text-ink-soft">
+              本作品由多模态审核 Agent 与人工复核共同把关。判定理由、证据链与切片时间轴见下方
+              「AI 审核报告」。
             </p>
-            <div className="mt-3 flex items-center gap-2">
-              <Badge
-                tone={
-                  video.audit_result === 'visible'
-                    ? 'success'
-                    : video.audit_result === 'rejected'
-                      ? 'danger'
-                      : 'warn'
-                }
-              >
-                {video.audit_result === 'visible'
-                  ? '已通过'
-                  : video.audit_result === 'rejected'
-                    ? '未通过'
-                    : '待审核'}
-              </Badge>
-              <Link to="/studio" className="text-xs text-brand-600 hover:underline">
-                查看 AI 工坊 →
-              </Link>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Badge tone={auditBadge.tone}>{auditBadge.label}</Badge>
+              <a href="#audit-report" className="text-xs font-medium text-brand-700 hover:underline">
+                查看审核报告 ↓
+              </a>
             </div>
+            {video.violations && (
+              <p className="mt-2 whitespace-pre-wrap break-words rounded-lg bg-rose-50 px-3 py-2 text-xs leading-relaxed text-rose-700">
+                <span className="font-medium">违规 / 拒绝说明：</span>
+                {video.violations}
+              </p>
+            )}
           </div>
 
           <div className="card p-4">
@@ -289,6 +328,15 @@ export function VideoPage() {
           </div>
         </aside>
       </div>
+
+      <AuditReportPanel
+        id="audit-report"
+        className="mt-8 scroll-mt-24"
+        audit={video.audit}
+        defaultOpen
+        title="AI 审核报告"
+        emptyHint="该作品尚无已保存的 AI 审核记录。完成 AI 审核后，结论、证据链与切片时间轴会显示在这里。"
+      />
     </div>
   )
 }

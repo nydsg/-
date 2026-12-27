@@ -255,9 +255,13 @@ check('RAG 返回项含 id/title/text/cat/score/source',
           for k in ('id', 'title', 'text', 'cat', 'score', 'source')), '字段缺失')
 
 r = app.test_client().post('/api/ai/chat', json={})
+check('匿名 /ai/chat 需登录 401', r.status_code == 401, f'{r.status_code}')
+r = client().post('/api/ai/chat', json={})
 check('/ai/chat 空消息 400', r.status_code == 400, f'{r.status_code}')
 
 r = app.test_client().post('/api/ai/tags', json={'title': '图书馆的一天'})
+check('匿名 /ai/tags 需登录 401', r.status_code == 401, f'{r.status_code}')
+r = client().post('/api/ai/tags', json={'title': '图书馆的一天'})
 b = r.get_json()
 check('/ai/tags 无 key 时返回兜底标签',
       r.status_code == 200 and isinstance(b.get('tags'), list) and len(b['tags']) > 0,

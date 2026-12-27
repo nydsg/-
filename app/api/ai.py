@@ -13,12 +13,13 @@ from flask import Blueprint, Response, request, session, stream_with_context
 
 from ..config import Config
 from ..db import use_cursor
-from ..security import (body, ensure_inside, fail, login_required, ok,
-                        safe_filename)
+from ..security import (body, ensure_inside, fail, is_auditor, login_required,
+                        ok, rate_limit, safe_filename)
 from ..ai.agent import AuditAgent
 from ..ai.copilot import describe_and_write
 from ..ai.llm import LLMClient, sse, stream_headers
 from ..ai import rag, segment_audit
+from ..audit_report import build_audit_payload
 
 logger = logging.getLogger(__name__)
 bp = Blueprint('ai', __name__)
@@ -70,6 +71,8 @@ WRITER_PROMPT = """你是校园创作社区的「AI 创作搭子」，帮助学�
 
 
 @bp.post('/chat')
+@login_required
+@rate_limit(30, 60, 'ai-chat')
 def chat():
     data = body()
     message = (data.get('message') or '').strip()
@@ -118,6 +121,8 @@ def _resolve_video(payload: dict):
 
     if pending_id:
         # 审核台、AI 工坊常用：直接给待审记录 id，后端把 zuopin_url 映射回磁盘路径
+        if not is_auditor():
+            return '', '', fail('需要审核员权限', 403)
         try:
             pid = int(pending_id)
         except (TypeError, ValueError):
@@ -142,11 +147,13 @@ def _resolve_video(payload: dict):
         except (TypeError, ValueError):
             return '', '', fail('video_id 非法')
         with use_cursor() as (_c, cur):
-            cur.execute('SELECT zuopin_path, zuopin_name FROM video_records WHERE id = %s',
+            cur.execute('SELECT user_id, zuopin_path, zuopin_name FROM video_records WHERE id = %s',
                         (vid,))
             row = cur.fetchone()
         if not row:
             return '', '', fail('作品不存在', 404)
+        if row.get('user_id') != session.get('user_id') and not is_auditor():
+            return '', '', fail('作品不存在或无权访问', 403)
         video_path = row.get('zuopin_path') or ''
         filename = filename or row.get('zuopin_name') or ''
         return video_path, filename, None
@@ -165,7 +172,9 @@ def _resolve_video(payload: dict):
         return video_path, filename or file.filename, None
 
     if filename:
-        # 演示/联调便利：允许直接传已在临时目录或上传目录里的文件名
+        # 演示/联调便利：允许直接传已在临时目录或上传目录里的文件名（仅审核员）
+        if not is_auditor():
+            return '', '', fail('需要审核员权限', 403)
         for root in (Config.TEMP_DIR, Config.UPLOAD_DIR):
             cand = os.path.join(root, os.path.basename(filename))
             if os.path.isfile(cand) and ensure_inside(root, cand):
@@ -177,6 +186,7 @@ def _resolve_video(payload: dict):
 
 @bp.post('/audit/stream')
 @login_required
+@rate_limit(12, 300, 'ai-audit')
 def audit_stream():
     """两种输入：已上传的 video_id，或现场上传的临时文件。"""
     payload = body() if request.is_json else {}
@@ -191,6 +201,7 @@ def audit_stream():
 # ---------------- 2.1 创作副驾：看视频写文案（SSE） ----------------
 @bp.post('/copilot/stream')
 @login_required
+@rate_limit(12, 300, 'ai-copilot')
 def copilot_stream():
     """上传一个视频，让 AI 看完后直接给出标题/简介/标签。
 
@@ -206,6 +217,7 @@ def copilot_stream():
 
 @bp.post('/audit/segment/stream')
 @login_required
+@rate_limit(12, 300, 'ai-segment')
 def audit_segment_stream():
     """切片审核：按时间切成若干段，逐段交给多模态模型，返回可定位到秒的结论。
 
@@ -242,6 +254,11 @@ def audit_segment_stream():
                 max_segments=max_segments):
             if ev.get('type') == 'result':
                 result_holder = ev
+            if ev.get('type') == 'done':
+                # 先落库再把 done 发给前端，避免前端一收到 done 就查询却读不到证据（竞态）
+                _persist_audit(result_holder, filename, video_id)
+                yield ev
+                return
             yield ev
         _persist_audit(result_holder, filename, video_id)
 
@@ -249,45 +266,56 @@ def audit_segment_stream():
 
 
 def _persist_audit(result_holder: dict, filename: str, video_id=None) -> None:
-    """把审核结论落库：audit_runs 存证据链，video_records 更新状态。
-
-    整片审核与切片审核共用（切片审核把时间轴放进 evidence 字段）。
-    """
+    """把审核结论落库：audit_runs 存完整证据链，video_records 更新状态。"""
     if not result_holder:
         return
     try:
+        vid = None
+        if video_id not in (None, ''):
+            try:
+                vid = int(video_id)
+            except (TypeError, ValueError):
+                vid = None
         verdict = result_holder.get('verdict', 'manual')
-        evidence = result_holder.get('evidence')
-        if evidence is None and result_holder.get('segments'):
-            # 切片模式：用段级时间轴当证据链
-            evidence = []
-            for s in result_holder['segments'][:10]:
-                detail = str(s.get('verdict') or '')
-                if s.get('scene'):
-                    detail += f"｜{s['scene']}"
-                if s.get('risks'):
-                    detail += '｜' + '、'.join(
-                        str(r.get('type') or '') for r in s['risks'])
-                evidence.append({'type': 'segment',
-                                 'ref': f"{s.get('start')}–{s.get('end')}s",
-                                 'detail': detail})
+        payload = build_audit_payload(result_holder)
         with use_cursor(commit=True) as (_c, cur):
+            video = None
+            if vid is not None:
+                cur.execute('SELECT user_id, zuopin_url FROM video_records WHERE id = %s', (vid,))
+                video = cur.fetchone()
+                # 只有作者本人或审核员才能把审核结果写回作品状态
+                if not video or (video['user_id'] != session.get('user_id')
+                                 and not is_auditor()):
+                    logger.warning('忽略越权审核回写: session=%s video_id=%s',
+                                   session.get('user_id'), vid)
+                    return
             cur.execute("""
                 INSERT INTO audit_runs
                   (video_id, user_id, filename, verdict, score, confidence,
                    evidence, model, latency_ms)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
-            """, (video_id, session.get('user_id'), (filename or '')[:255], verdict,
+            """, (vid, session.get('user_id'), (filename or '')[:255], verdict,
                   result_holder.get('score'), result_holder.get('confidence'),
-                  json.dumps(evidence or [], ensure_ascii=False),
+                  json.dumps(payload, ensure_ascii=False),
                   result_holder.get('model'), result_holder.get('elapsed_ms')))
-            if video_id:
+            if vid is not None and video:
                 status = {'pass': 'visible', 'reject': 'rejected'}.get(verdict, 'pending')
                 cur.execute('UPDATE video_records SET audit_result = %s WHERE id = %s',
-                            (status, int(video_id)))
+                            (status, vid))
+                uid = video.get('user_id')
+                url = video.get('zuopin_url') or ''
+                if status == 'visible':
+                    cur.execute('DELETE FROM NOAI_shenhe WHERE user_id = %s AND zuopin_url = %s',
+                                (uid, url))
+                elif status == 'rejected':
+                    reasons = result_holder.get('reasons') or []
+                    reason = '；'.join(str(x) for x in reasons)[:500] or 'AI 审核不通过'
+                    cur.execute(
+                        "UPDATE NOAI_shenhe SET status = 'rejected', reason = %s "
+                        "WHERE user_id = %s AND zuopin_url = %s AND status = 'pending'",
+                        (reason, uid, url))
     except Exception as e:
         logger.warning('审核结果落库失败: %s', e)
-
 
 def _audit_events(agent: AuditAgent, video_path: str, filename: str, video_id):
     yield {'type': 'start', 'filename': filename,
@@ -296,12 +324,18 @@ def _audit_events(agent: AuditAgent, video_path: str, filename: str, video_id):
     for ev in agent.run(video_path=video_path, filename=filename):
         if ev.get('type') == 'result':
             result_holder = ev
+        if ev.get('type') == 'done':
+            # 先落库再发 done：前端收到 done 后立刻刷新即可读到最新证据
+            _persist_audit(result_holder, filename, video_id)
+            yield ev
+            return
         yield ev
     _persist_audit(result_holder, filename, video_id)
 
 
 # ---------------- 3. RAG 检索（可单独演示） ----------------
 @bp.get('/rag/search')
+@rate_limit(90, 60, 'ai-rag')
 def rag_search():
     query = (request.args.get('q') or '').strip()
     top_k = min(max(int(request.args.get('k') or 4), 1), 10)
@@ -314,6 +348,8 @@ def rag_search():
 
 # ---------------- 4. 生成标签（结构化输出演示） ----------------
 @bp.post('/tags')
+@login_required
+@rate_limit(30, 60, 'ai-tags')
 def gen_tags():
     data = body()
     title = (data.get('title') or '').strip()
@@ -349,10 +385,17 @@ def gen_tags():
 @login_required
 def audit_history():
     with use_cursor() as (_c, cur):
-        cur.execute("""
-            SELECT id, filename, verdict, score, confidence, model, latency_ms, created_at
-            FROM audit_runs ORDER BY id DESC LIMIT 20
-        """)
+        # 普通用户只看自己的审核记录；审核员可看全站
+        if is_auditor():
+            cur.execute("""
+                SELECT id, filename, verdict, score, confidence, model, latency_ms, created_at
+                FROM audit_runs ORDER BY id DESC LIMIT 20
+            """)
+        else:
+            cur.execute("""
+                SELECT id, filename, verdict, score, confidence, model, latency_ms, created_at
+                FROM audit_runs WHERE user_id = %s ORDER BY id DESC LIMIT 20
+            """, (session['user_id'],))
         rows = cur.fetchall() or []
     return ok(items=[{
         'id': r['id'], 'filename': r.get('filename'), 'verdict': r.get('verdict'),

@@ -97,13 +97,22 @@ check('语料含人工判例', any(h['source'] == 'case' or h['id'].startswith('
 
 print('== 8. AI 审核流（SSE，真实视频）==')
 video_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                          'uploads', 'temp_video', 'demo_audit.mp4')
+                          'uploads', 'temp_video', 'case_normal.mp4')
+if not os.path.isfile(video_path):
+    # 首次运行：生成合成样本（与 seed 共用同一生成器）
+    try:
+        import sys as _sys
+        _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        from demo_media import ensure_test_videos
+        ensure_test_videos()
+    except Exception as e:
+        print(f'  生成测试视频失败: {e}')
 if os.path.isfile(video_path):
     events = []
     # 注意：SSE 迭代必须 (a) 禁用代理 (b) 有明确 read timeout (c) 遇到 done 立即停，
     # 否则 requests 会一直等连接关闭，看起来像"卡死"。
     with s.post(f'{BASE}/api/ai/audit/stream',
-                json={'filename': 'demo_audit.mp4'}, stream=True,
+                json={'filename': 'case_normal.mp4'}, stream=True,
                 timeout=(10, 60)) as resp:
         check('审核流 HTTP 200', resp.status_code == 200, f'{resp.status_code}')
         for line in resp.iter_lines(decode_unicode=True):
@@ -132,7 +141,7 @@ if os.path.isfile(video_path):
     h = s.get(f'{BASE}/api/ai/audit/history').json()
     check('审核记录已落库', len(h.get('items', [])) >= 1, f"{len(h.get('items', []))}")
 else:
-    print('  SKIP 测试视频不存在')
+    check('测试视频存在', False, 'uploads/temp_video/case_normal.mp4 不存在')
 
 print('== 9. 未登录隔离 ==')
 anon = requests.Session()

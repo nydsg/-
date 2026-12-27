@@ -36,6 +36,8 @@ export interface VideoDetail extends VideoCard {
   comment_count: number
   audit_result?: string
   violations?: string
+  /** 最新一次审核记录（含证据链与切片）；无记录时为 null */
+  audit?: AuditRecord | null
 }
 
 export interface Comment {
@@ -132,6 +134,82 @@ export interface AuditResult {
   elapsed_ms: number
   model: string
   ai_enabled: boolean
+}
+
+/* ---------------- 证据历史 / 审核报告 ---------------- */
+export interface AuditEvidence {
+  type: string
+  ref: string
+  detail: string
+}
+
+/** GET /api/videos/<id> 的 audit、/api/review/queue 的 item.audit 共用 */
+export interface AuditRecord {
+  id?: number
+  verdict: Verdict
+  score: number
+  confidence: number
+  reasons: string[]
+  categories: string[]
+  evidence: AuditEvidence[]
+  suggestions: string[]
+  evidence_strength?: number
+  narrative?: string
+  segments?: SegmentItem[]
+  steps?: AuditStep[]
+  model?: string
+  latency_ms?: number
+  created_at?: string
+}
+
+/* ---------------- 我的投稿 / 申诉 ---------------- */
+export interface AppealInfo {
+  id: number
+  status: 'pending' | 'accepted' | 'rejected' | string
+  reason: string
+  decision_note?: string
+  created_at?: string
+  decided_at?: string
+}
+
+export interface MyVideo extends VideoCard {
+  status: string
+  violations?: string
+  appeal?: AppealInfo | null
+}
+
+export interface ReviewAppeal {
+  id: number
+  video_id?: number
+  title?: string
+  url?: string
+  uploader?: string
+  appeal_reason?: string
+  status?: 'pending' | 'accepted' | 'rejected' | string
+  decision_note?: string
+  violation_reason?: string
+  created_at?: string
+  decided_at?: string
+}
+
+/* ---------------- 审核员申请 ---------------- */
+export interface AuditorMe {
+  is_auditor: boolean
+  eligible: boolean
+  days_registered: number
+  min_days?: number
+  self_auditor_enabled?: boolean
+  application: { status: string; created_at?: string; decided_at?: string } | null
+}
+
+export interface AuditorApplication {
+  user_id: number
+  username: string
+  name: string
+  school?: string
+  status: string
+  created_at?: string
+  days_registered?: number
 }
 
 export interface AiStatus {

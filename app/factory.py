@@ -1,6 +1,8 @@
 """应用工厂：注册蓝图、统一错误处理、托管 SPA、兼容旧静态路由。"""
 import logging
 import os
+import time
+from urllib.parse import urlparse
 
 from flask import Flask, jsonify, request, send_from_directory
 
@@ -30,8 +32,43 @@ def create_app(config_object=Config) -> Flask:
     _register_files(app)
     _register_spa(app)
     _register_errors(app)
+    _register_security_headers(app)
     _bootstrap(app)
     return app
+
+
+def _register_security_headers(app: Flask) -> None:
+    """安全响应头 + 同源校验 + 超限 JSON 错误。"""
+
+    @app.after_request
+    def _headers(resp):
+        resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
+        resp.headers.setdefault('X-Frame-Options', 'SAMEORIGIN')
+        resp.headers.setdefault('Referrer-Policy', 'strict-origin-when-cross-origin')
+        if request.path.startswith('/api/'):
+            resp.headers.setdefault('Cache-Control', 'no-store')
+        else:
+            resp.headers.setdefault(
+                'Content-Security-Policy',
+                "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+                "style-src 'self' 'unsafe-inline'; script-src 'self'; "
+                "connect-src 'self'; frame-ancestors 'self'; base-uri 'self'")
+        return resp
+
+    @app.before_request
+    def _same_origin_guard():
+        if request.method in ('POST', 'PUT', 'PATCH', 'DELETE'):
+            origin = request.headers.get('Origin')
+            if origin:
+                if origin == 'null' or urlparse(origin).netloc != request.host:
+                    return jsonify({'success': False, 'error': '跨站请求被拒绝'}), 403
+        return None
+
+    @app.errorhandler(413)
+    def _too_large(e):
+        limit_mb = int(app.config.get('MAX_CONTENT_LENGTH', 0) / (1024 * 1024))
+        return jsonify({'success': False, 'error': f'文件过大，最大支持 {limit_mb}MB'}), 413
+
 
 
 def _register_blueprints(app: Flask) -> None:
@@ -144,16 +181,21 @@ def _bootstrap(app: Flask) -> None:
 
     # 启动自检结果：供 /api/health 暴露，避免"表没建但界面看不出来"
     schema_state = {'ok': False, 'error': '数据库不可用', 'tables': 0}
+    last_schema_try = [0.0]
 
-    if ping():
+    def _try_schema() -> None:
+        last_schema_try[0] = time.monotonic()
         try:
             created = ensure_schema()
-            schema_state = {'ok': True, 'error': '', 'tables': len(created or [])}
+            schema_state.update(ok=True, error='', tables=len(created or []))
             logger.info('数据库就绪，表结构已校验（%s 张表）', schema_state['tables'])
         except Exception as e:
             # 建表失败必须明确暴露：否则会出现"db=true 但一张表都没有"的假健康
-            schema_state = {'ok': False, 'error': str(e), 'tables': 0}
-            logger.error('表结构创建失败，服务以降级模式启动: %s', e)
+            schema_state.update(ok=False, error=str(e), tables=0)
+            logger.error('表结构创建失败: %s', e)
+
+    if ping():
+        _try_schema()
     else:
         logger.warning('数据库不可用：服务将以降级模式启动，AI 与业务接口返回 503')
 
@@ -168,6 +210,9 @@ def _bootstrap(app: Flask) -> None:
     def health():
         from .ai.llm import LLMClient as _LLM
         db_ok = ping()
+        # 启动时 DB 不可用、之后 MySQL 恢复：限频重试建表，不必重启服务
+        if db_ok and not schema_state['ok'] and time.monotonic() - last_schema_try[0] > 10:
+            _try_schema()
         healthy = bool(db_ok and schema_state['ok'])
         return jsonify({
             'status': 'ok' if healthy else 'degraded',

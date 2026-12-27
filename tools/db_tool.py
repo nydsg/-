@@ -16,6 +16,7 @@ for _s in (sys.stdout, sys.stderr):
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, 'tools'))
 
 import pymysql  # noqa: E402
 from werkzeug.security import generate_password_hash  # noqa: E402
@@ -52,10 +53,6 @@ def status():
     for t in tables:
         cur.execute(f'SELECT COUNT(*) AS c FROM `{t}`')
         print(f'  {t:<20} {cur.fetchone()["c"]:>5} 行')
-    cur.close()
-    conn.close()
-
-
 SEED_USERS = [
     ('demo', '同学小演', '计算机学院', '记录校园里的每一件小事 ✨'),
     ('lin', '林同学', '新闻传播学院', '喜欢拍食堂和晚霞'),
@@ -73,6 +70,11 @@ SEED_VIDEOS = [
 
 
 def seed():
+    # 先生成可播放的合成演示视频（首次约数秒；不是真实校园素材）
+    from demo_media import ensure_demo_media, ensure_test_videos
+    media = ensure_demo_media()
+    ensure_test_videos()
+
     conn = connect()
     cur = conn.cursor()
 
@@ -93,21 +95,60 @@ def seed():
     conn.commit()
     print('用户:', ids)
 
-    # 作品（用原项目自带的静态图当封面）
+    # 作品：每条都对应真实可播放的合成视频 + 存在的封面（不再是空 URL 壳数据）
     covers = ['/static/jpg/home.jpg', '/static/jpg/shouye.jpg', '/static/jpg/dongtai.jpg',
-              '/static/jpg/beijing.jpg', '/static/jpg/chuangzuo.jpg', '/static/jpg/hot.jpg']
+              '/static/jpg/beijing.jpg', '/static/jpg/chuangzuo.jpg', '/static/jpg/shouye2.jpg']
     for i, (title, tags, views, owner) in enumerate(SEED_VIDEOS):
+        path = media[title]
+        url = f'/uploads/demo_seed/{os.path.basename(path)}'
+        size = os.path.getsize(path)
         cur.execute('SELECT id FROM video_records WHERE zuopin_name = %s', (title,))
-        if cur.fetchone():
+        row = cur.fetchone()
+        if row:
+            cur.execute(
+                'UPDATE video_records SET saved_name=%s, zuopin_path=%s, zuopin_url=%s, '
+                'cover_path=%s, file_size=%s, audit_result=%s WHERE id=%s',
+                (f'{title}.mp4', path, url, covers[i % len(covers)], size,
+                 'visible', row['id']))
             continue
         cur.execute(
             """INSERT INTO video_records
                  (user_id, username, zuopin_name, saved_name, zuopin_path, zuopin_url,
                   cover_path, file_size, upload_time, view_count, tags, audit_result)
                VALUES (%s,%s,%s,%s,%s,%s,%s,%s, NOW(), %s,%s,'visible')""",
-            (ids[owner], owner, title, f'{title}.mp4',
-             os.path.join(ROOT, 'uploads', title, f'{title}.mp4'),
-             '', covers[i % len(covers)], 1024 * (i + 3), views, tags))
+            (ids[owner], owner, title, f'{title}.mp4', path, url,
+             covers[i % len(covers)], size, views, tags))
+
+    # 被拒示例：让评委/队友可以直接体验「学生申诉 → 审核员改判」闭环
+    import shutil
+    rejected_path = os.path.join(os.path.dirname(media[SEED_VIDEOS[1][0]]), 'rejected_example.mp4')
+    # 每次 seed 同步刷新，保证源视频转码升级后示例文件同步更新
+    shutil.copyfile(media[SEED_VIDEOS[1][0]], rejected_path)
+    rejected_title = '广告营销示例（可体验申诉）'
+    rejected_url = f'/uploads/demo_seed/{os.path.basename(rejected_path)}'
+    cur.execute('SELECT id FROM video_records WHERE zuopin_name = %s', (rejected_title,))
+    if not cur.fetchone():
+        cur.execute(
+            """INSERT INTO video_records
+                 (user_id, username, zuopin_name, zuopin_desc, saved_name, zuopin_path,
+                  zuopin_url, cover_path, file_size, upload_time, view_count, tags,
+                  audit_result, violations)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,NOW(),0,%s,'rejected',%s)""",
+            (ids['lin'], 'lin', rejected_title,
+             '演示：上传后被拒的作品，可由 lin 登录后提交申诉。',
+             'rejected_example.mp4', rejected_path, rejected_url, '/static/jpg/dongtai.jpg',
+             os.path.getsize(rejected_path), '示例,广告营销',
+             '示例：画面文字含站外引流内容（用于体验申诉流程）'))
+        cur.execute(
+            'SELECT id FROM NOAI_shenhe WHERE user_id=%s AND zuopin_url=%s',
+            (ids['lin'], rejected_url))
+        if not cur.fetchone():
+            cur.execute(
+                'INSERT INTO NOAI_shenhe (user_id, zuopin_url, tags, status, reason) '
+                "VALUES (%s,%s,%s,'rejected',%s)",
+                (ids['lin'], rejected_url, '示例,广告营销',
+                 '示例：画面文字含站外引流内容（用于体验申诉流程）'))
+
     conn.commit()
 
     # 把 demo 设为审核员
@@ -133,7 +174,7 @@ def seed():
 
     cur.close()
     conn.close()
-    print('演示数据已就绪')
+    print('演示数据已就绪（6 条可播可见 + 1 条被拒示例；可在 README 的团队/测试说明体验申诉）')
 
 
 def reset():

@@ -1,13 +1,14 @@
 {
-  "_comment": "把本文件内容合并到你的 MCP 客户端配置里即可。路径请按实际位置修改。",
+  "_comment": "合并到 MCP 客户端配置；把 <PROJECT_ROOT> 换成项目绝对路径（如 E:/campus/nydsg-project）。不要提交真实个人路径和密钥。",
   "mcpServers": {
     "campus-content-audit": {
-      "command": "C:\\Users\\联想\\Desktop\\xiangmu1\\.venv\\Scripts\\python.exe",
+      "command": "<PROJECT_ROOT>/.venv/Scripts/python.exe",
       "args": [
-        "C:\\Users\\联想\\Desktop\\xiangmu1\\mcp_server.py"
+        "<PROJECT_ROOT>/mcp_server.py"
       ],
       "env": {
-        "PYTHONIOENCODING": "utf-8"
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONPATH": "<PROJECT_ROOT>"
       }
     }
   }

@@ -17,6 +17,9 @@ import types
 import tempfile
 import unittest
 
+# 此文件测旧版 zhanshizhan；旧版读 DB_PASSWORD 后才走假连接，给一个不会用于连接的占位值
+os.environ.setdefault('DB_PASSWORD', 'test-only-not-real')
+
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)

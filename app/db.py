@@ -22,9 +22,7 @@ class DatabaseUnavailable(RuntimeError):
 def _connect(dict_cursor: bool = False):
     conf = dict(Config.DB_CONFIG)
     conf.pop('cursorclass', None)
-    if not conf.get('password'):
-        raise DatabaseUnavailable(
-            '数据库口令未配置：请设置环境变量 DB_PASSWORD 或创建 .db_password 文件')
+    # 允许空口令：本地 MySQL 常在开发机上用空口令；是否可用交给真实连接判断
     try:
         conn = pymysql.connect(
             cursorclass=pymysql.cursors.DictCursor if dict_cursor
@@ -158,6 +156,7 @@ def ensure_schema():
                reply_to_name VARCHAR(100) DEFAULT NULL,
                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                KEY idx_parent (parent_id),
+               KEY idx_video (video_id),
                FOREIGN KEY (video_id) REFERENCES video_records(id),
                FOREIGN KEY (user_id) REFERENCES users(id)
            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"""),
@@ -226,6 +225,7 @@ def ensure_schema():
                user_id INT NOT NULL,
                status VARCHAR(20) NOT NULL DEFAULT 'pending',
                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+               decided_at TIMESTAMP NULL DEFAULT NULL,
                UNIQUE KEY unique_apply (user_id),
                FOREIGN KEY (user_id) REFERENCES users(id)
            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"""),
@@ -260,6 +260,20 @@ def ensure_schema():
                verdict VARCHAR(20),
                source VARCHAR(40) DEFAULT 'manual',
                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+           ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"""),
+        ('appeals', """CREATE TABLE IF NOT EXISTS appeals (
+               id INT PRIMARY KEY AUTO_INCREMENT,
+               video_id INT NOT NULL,
+               user_id INT NOT NULL,
+               reason VARCHAR(500) NOT NULL,
+               status VARCHAR(20) NOT NULL DEFAULT 'pending',
+               decision_note VARCHAR(500) NOT NULL DEFAULT '',
+               created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+               decided_at TIMESTAMP NULL DEFAULT NULL,
+               KEY idx_appeals_status (status),
+               KEY idx_appeals_video (video_id),
+               FOREIGN KEY (video_id) REFERENCES video_records(id) ON DELETE CASCADE,
+               FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"""),
     ]
 
@@ -305,6 +319,22 @@ def ensure_schema():
                 logger.info('已补充字段 video_records.zuopin_desc')
     except Exception as e:
         failed.append(('video_records.zuopin_desc', str(e)))
+        logger.error('补列失败: %s', e)
+
+    # 老库补列：auditor_apply.decided_at（申请审批时间，幂等）
+    try:
+        with use_cursor(dict_cursor=False, commit=True) as (_conn, cur):
+            cur.execute("""
+                SELECT COUNT(*) FROM information_schema.COLUMNS
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'auditor_apply'
+                  AND COLUMN_NAME = 'decided_at'
+            """)
+            row = cur.fetchone()
+            if row and row[0] == 0:
+                cur.execute('ALTER TABLE auditor_apply ADD COLUMN decided_at TIMESTAMP NULL DEFAULT NULL')
+                logger.info('已补充字段 auditor_apply.decided_at')
+    except Exception as e:
+        failed.append(('auditor_apply.decided_at', str(e)))
         logger.error('补列失败: %s', e)
 
     if failed:

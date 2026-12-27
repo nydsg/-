@@ -55,11 +55,17 @@ CATEGORY_ORDER = ['政治敏感', '色情低俗', '暴力危险', '违法违规'
 
 # ---------------- 文本特征 ----------------
 def _tokens(text: str) -> list[str]:
+    """英文/数字词 + 中文 bigram。
+
+    不再输出单汉字 token：`的/学/生/内/容` 这类单字会把任何一句中文都顶成 1.0 命中。
+    中文按连续汉字片段切 bigram（不跨标点/空格），英文数字保留原词。
+    """
     text = (text or '').lower()
     latin = re.findall(r'[a-z0-9]+', text)
-    cjk = re.findall(r'[\u4e00-\u9fff]', text)
-    bigrams = [''.join(pair) for pair in zip(cjk, cjk[1:])]
-    return latin + cjk + bigrams
+    bigrams: list[str] = []
+    for run in re.findall(r'[\u4e00-\u9fff]+', text):
+        bigrams.extend(run[i:i + 2] for i in range(len(run) - 1))
+    return latin + bigrams
 
 
 @dataclass
@@ -68,26 +74,42 @@ class Hit:
     title: str
     text: str
     cat: str
-    score: float
+    score: float                 # 相对 top 归一化分（top=1.0）
     source: str = 'rulebook'
+    raw: float = 0.0             # 原始 TF-IDF 分
+    coverage: float = 0.0        # 命中查询词覆盖度
+    matched_terms: tuple = ()
 
     def as_dict(self) -> dict:
         return {'id': self.id, 'title': self.title, 'text': self.text,
                 'cat': self.cat, 'score': round(self.score, 3),
+                'raw': round(self.raw, 3), 'coverage': round(self.coverage, 3),
+                'matched_terms': list(self.matched_terms),
                 'source': self.source}
 
 
 class Retriever:
-    """TF-IDF 检索器。语料小（几十条），每次请求重建索引也只要 <1ms。"""
+    """TF-IDF 检索器：中文 bigram + 整词关键词命中 + 相关度门槛。
+
+    阈值是针对 8 条内置规范的小语料手工调的启发式（见 tools/rag_eval.py），
+    不是官方指标；读取到 DB 判例后语料变化，阈值效果需重新评估。
+    """
+    MIN_COVERAGE = 0.15          # 命中词覆盖度下限
+    SINGLE_TERM_COVERAGE = 0.40  # 只命中 1 个词（且无整词关键词）时要求更高
+    RELATIVE_CUTOFF = 0.35       # 原始分低于 top 的 35% 视为长尾噪声，不返回
+    COVERAGE_CAP = 8             # 覆盖度分母封顶，避免长 OCR 把相关词都稀释掉
 
     def __init__(self, docs: list[dict]):
         self.docs = docs
         self._df: Counter = Counter()
         self._doc_tokens: list[Counter] = []
+        self._doc_keywords: list[list[str]] = []
         for d in docs:
             toks = Counter(_tokens(f"{d.get('title','')} {d.get('text','')} "
                                    f"{d.get('keywords','')} {d.get('cat','')}"))
             self._doc_tokens.append(toks)
+            self._doc_keywords.append([w.strip().lower()
+                                       for w in (d.get('keywords') or '').split() if w.strip()])
             for t in toks:
                 self._df[t] += 1
         self._n = max(1, len(docs))
@@ -96,29 +118,50 @@ class Retriever:
         return math.log((self._n + 1) / (self._df.get(term, 0) + 1)) + 1.0
 
     def search(self, query: str, top_k: int = 3) -> list[Hit]:
+        q_lower = (query or '').lower()
         qtoks = Counter(_tokens(query))
         if not qtoks:
             return []
-        scored: list[tuple[float, int]] = []
+        denom = max(1, min(len(qtoks), self.COVERAGE_CAP))
+        scored: list[tuple[float, int, float, tuple]] = []
         for idx, dtoks in enumerate(self._doc_tokens):
-            score = 0.0
+            match_score = 0.0
+            matched: set[str] = set()
             for term, qcount in qtoks.items():
                 if term in dtoks:
-                    score += (1 + math.log(qtf := dtoks[term])) * self._idf(term) * (1 + math.log(qcount))
-            if score > 0:
-                scored.append((score, idx))
+                    match_score += ((1 + math.log(dtoks[term])) * self._idf(term)
+                                    * (1 + math.log(qcount)))
+                    matched.add(term)
+            # 整词关键词命中（>=2 字；单字关键词不再放行，避免“性/烟/酒”误伤）
+            kw_hits = [kw for kw in self._doc_keywords[idx]
+                       if len(kw) >= 2 and kw in q_lower]
+            raw = match_score + 1.5 * sum(self._idf(kw) for kw in kw_hits)
+            if raw <= 0:
+                continue
+            effective = len(matched) + 0.5 * len(kw_hits)
+            coverage = min(1.0, effective / denom)
+            if coverage < self.MIN_COVERAGE:
+                continue
+            if len(matched) <= 1 and not kw_hits and coverage < self.SINGLE_TERM_COVERAGE:
+                continue
+            scored.append((raw, idx, coverage, tuple(sorted(matched))))
         if not scored:
             return []
-        top = max(s for s, _ in scored)
-        scored.sort(reverse=True)
-        out = []
-        for score, idx in scored[:top_k]:
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        top = scored[0][0]
+        out: list[Hit] = []
+        for raw, idx, coverage, matched in scored:
+            if raw < top * self.RELATIVE_CUTOFF:
+                continue
             d = self.docs[idx]
             out.append(Hit(
                 id=d.get('id', ''), title=d.get('title', ''), text=d.get('text', ''),
-                cat=d.get('cat', ''), score=score / top,
+                cat=d.get('cat', ''), score=raw / top,
                 source=d.get('source', 'rulebook'),
+                raw=raw, coverage=coverage, matched_terms=matched,
             ))
+            if len(out) >= top_k:
+                break
         return out
 
 
